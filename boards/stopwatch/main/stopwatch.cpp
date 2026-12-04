@@ -1,0 +1,134 @@
+#include "stopwatch.h"
+#include "app.h"
+#include "esp_log.h"
+#include "esp_err.h"
+#include "bsp/display.h"
+#include "bsp/touch.h"
+#include "bsp/m5stack_stopwatch.h"
+#include "driver/gpio.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "esp_heap_caps.h"
+
+// Even origins meet CO5300 transfer alignment. All four viewport corners fit on the dial.
+static constexpr int X0 = ((BSP_LCD_H_RES - LCD_W) / 2) & ~1;
+static constexpr int Y0 = ((BSP_LCD_V_RES - LCD_H) / 2) & ~1;
+static constexpr bool inside_viewport(int x, int y) {
+    return x >= X0 && y >= Y0 && x < X0 + LCD_W && y < Y0 + LCD_H;
+}
+// Translate panel coordinates back to MiniNav's existing decoder/UI coordinates.
+static constexpr int frame_x(int x) { return x - X0; }
+static constexpr int frame_y(int y) { return y - Y0; }
+static_assert(frame_x(X0) == 0 && frame_y(Y0) == 0);
+static_assert(frame_x(X0 + LCD_W - 1) == LCD_W - 1 && frame_y(Y0 + LCD_H - 1) == LCD_H - 1);
+
+static constexpr int radius = BSP_LCD_H_RES / 2;
+static_assert(BSP_LCD_H_RES == BSP_LCD_V_RES);
+static_assert((radius - X0) * (radius - X0) + (radius - Y0) * (radius - Y0) < radius * radius);
+static_assert(inside_viewport(X0, Y0) && inside_viewport(X0 + LCD_W - 1, Y0 + LCD_H - 1));
+static_assert(!inside_viewport(X0 - 1, Y0) && !inside_viewport(X0, Y0 + LCD_H));
+static esp_lcd_touch_handle_t touch;
+static bsp_lcd_handles_t lcd;
+static SemaphoreHandle_t completed;
+
+static bool on_color_done(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t *, void *) {
+    BaseType_t woke = pdFALSE;
+    xSemaphoreGiveFromISR(completed, &woke);
+    return woke == pdTRUE;
+}
+
+static void transfer(int x, int y, int w, int h, const uint16_t *pixels) {
+    ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(lcd.panel, x, y, x + w, y + h, pixels));
+    // Never reuse the DMA source while the panel IO still owns it.
+    if (!xSemaphoreTake(completed, pdMS_TO_TICKS(1000))) ESP_ERROR_CHECK(ESP_ERR_TIMEOUT);
+}
+
+void stopwatch_init(int max_transfer) {
+    completed = xSemaphoreCreateBinary();
+    if (!completed || !bsp_io_expander_init()) ESP_ERROR_CHECK(ESP_FAIL);
+    bsp_display_config_t config = {};
+    config.max_transfer_sz = max_transfer;
+    ESP_ERROR_CHECK(bsp_display_new_with_handles(&config, &lcd));
+    esp_lcd_panel_io_callbacks_t callbacks = {};
+    callbacks.on_color_trans_done = on_color_done;
+    ESP_ERROR_CHECK(esp_lcd_panel_io_register_event_callbacks(lcd.io, &callbacks, nullptr));
+    ESP_ERROR_CHECK(bsp_display_brightness_set(25));
+
+    const int rows = max_transfer / (2 * BSP_LCD_H_RES);
+    auto *black = (uint16_t *)heap_caps_calloc(rows * BSP_LCD_H_RES, 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (!black) ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
+    for (int y = 0; y < BSP_LCD_V_RES; y += rows) {
+        int n = BSP_LCD_V_RES - y < rows ? BSP_LCD_V_RES - y : rows;
+        transfer(0, y, BSP_LCD_H_RES, n, black);
+    }
+    heap_caps_free(black);
+    // Controller revisions differ. The physical buttons also work without touch.
+    const esp_err_t touch_result = bsp_touch_new(nullptr, &touch);
+    if (touch_result != ESP_OK) {
+        touch = nullptr;
+        ESP_LOGW("stopwatch", "Touch unavailable: %s", esp_err_to_name(touch_result));
+    }
+    gpio_config_t buttons = {};
+    buttons.pin_bit_mask = (1ULL << BSP_BUTTON_KEYA_YELLOW_IO) | (1ULL << BSP_BUTTON_KEYB_BLUE_IO);
+    buttons.mode = GPIO_MODE_INPUT;
+    buttons.pull_up_en = GPIO_PULLUP_ENABLE;
+    ESP_ERROR_CHECK(gpio_config(&buttons));
+}
+
+void stopwatch_push(int y, int lines, const uint16_t *pixels) {
+    transfer(X0, Y0 + y, LCD_W, lines, pixels);
+}
+
+void stopwatch_poll_buttons() {
+    static const gpio_num_t pins[] = {BSP_BUTTON_KEYA_YELLOW_IO, BSP_BUTTON_KEYB_BLUE_IO};
+    static bool raw[2], stable[2];
+    static int64_t changed[2];
+    const auto now = esp_timer_get_time();
+    for (int i = 0; i < 2; ++i) {
+        const bool down = gpio_get_level(pins[i]) == 0;
+        if (down != raw[i]) { raw[i] = down; changed[i] = now; }
+        if (down != stable[i] && now - changed[i] >= 30000) {
+            stable[i] = down;
+            if (down && i == 0) app_toggle_demo("Key A");
+            if (down && i == 1) app_toggle_night("Key B");
+        }
+    }
+}
+
+void stopwatch_poll_touch(void (*status_tap)(int, int)) {
+    static bool contact, forwarding;
+    static int last_x, last_y;
+    if (!touch) return;
+    if (esp_lcd_touch_read_data(touch) != ESP_OK) {
+        if (forwarding) aap_send_touch(1, last_x, last_y);
+        forwarding = false;
+        contact = false;
+        return;
+    }
+    esp_lcd_touch_point_data_t point = {};
+    uint8_t count = 0;
+    bool pressed = esp_lcd_touch_get_data(touch, &point, &count, 1) == ESP_OK && count;
+    bool video = g_app.stage >= STAGE_VIDEO && !g_app.demo;
+    bool on_map = pressed && inside_viewport(point.x, point.y);
+    if (forwarding && (!on_map || !video || !g_app.touch_enabled)) {
+        aap_send_touch(1, last_x, last_y);
+        forwarding = false;
+    }
+    if (on_map) {
+        const int lx = frame_x(point.x), ly = frame_y(point.y);
+        if (!contact && !video && !g_app.demo) status_tap(lx, ly);
+        if (video && g_app.touch_enabled && (!contact || forwarding)) {
+            int ax = lx * 2 + g_video_crop_x - g_video_margin_w / 2;
+            int ay = ly * 2;
+            if (!forwarding || last_x != ax || last_y != ay)
+                aap_send_touch(forwarding ? 2 : 0, ax, ay);
+            last_x = ax;
+            last_y = ay;
+            forwarding = true;
+        }
+    }
+    contact = pressed;
+}

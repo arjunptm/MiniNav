@@ -115,3 +115,19 @@ docs/               the guide website (GitHub Pages): web flasher (flash/), case
 - MiniNav is licensed under the GNU AGPL-3.0 (`LICENSE`).
 
 Not affiliated with Google. Android Auto is a trademark of Google LLC.
+
+## Experimental M5Stack StopWatch C152 build
+
+The repository root builds the original Waveshare firmware. Select the StopWatch by using the CMake project under `boards/stopwatch`. Both projects compile the same MiniNav network, Android Auto, video, demo and status UI sources. Use separate build directories and each project's dependency lock.
+
+With ESP-IDF 5.4.2 active, fetch LovyanGFX 1.2.32 into the usual root component directory. From the MiniNav checkout, use the following commands with a space-free path to the checkout:
+
+```sh
+cmake -S boards/stopwatch -B build-stopwatch -G Ninja -DESP_PLATFORM=1 -DIDF_TARGET=esp32s3
+cmake --build build-stopwatch
+cmake --build build-stopwatch --target size
+```
+
+On Windows use the mapped workspace and activated Python interpreter from the [Windows setup guide](https://github.com/arjunptm/smart-keychain/blob/AI-m1-build-setup/docs/windows-build.md). Give CMake the mapped absolute source and build paths and the same PYTHON setting as the guide. The application file is `build-stopwatch/mininav_stopwatch.bin`.
+
+The first C152 candidate keeps the full 320 × 240 MiniNav viewport inside the round display. Key A toggles the embedded demo and Key B toggles day/night. The BSP touch path maps the central viewport to the existing status controls and Android Auto touch coordinates. Points outside the viewport are ignored. This candidate uses a fixed orientation, 25% brightness and no SD card. Validate panel, touch, buttons and throughput on the actual board after factory recovery is established.

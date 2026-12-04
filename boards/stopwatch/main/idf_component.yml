@@ -1,0 +1,5 @@
+dependencies:
+  idf: "==5.4.2"
+  espressif/esp_h264: "==1.4.1"
+  espressif/m5stack_stopwatch: "==1.0.0"
+  espressif/esp_lcd_touch: "==1.2.1"
