@@ -21,6 +21,10 @@
 
 static const char *TAG = "board";
 
+#if MININAV_STOPWATCH
+#include "stopwatch.h"
+static lgfx::LGFX_Device *const sprite_parent = nullptr;
+#else
 // ---- pins (Waveshare ESP32-S3-Touch-LCD-2.8 demo code) ----------------------
 #define PIN_LCD_SCLK 40
 #define PIN_LCD_MOSI 45
@@ -93,6 +97,8 @@ public:
 };
 
 static LGFX lcd;
+static auto *const sprite_parent = &lcd;
+#endif
 
 // ---- frame hand-off ---------------------------------------------------------
 // Four PSRAM frames: on the wire, pending, being filled, and the last one shown (kept intact so
@@ -182,7 +188,7 @@ static void smooth_arc(LGFX_Sprite &s, int cx, int cy, float r, float th, float 
 }
 
 // ---- status screen (rendered off-screen, pushed whole: no visible redraw) ------------------
-static LGFX_Sprite s_ui(&lcd);
+static LGFX_Sprite s_ui(sprite_parent);
 static uint16_t *s_ui_buf;
 
 static void text_mininav(LGFX_Sprite &s, const uint8_t *font, int x, int y, uint32_t mini, uint32_t nav, bool center) {
@@ -295,7 +301,7 @@ static void render_status(void) {
 #define TOAST_H 36
 #define TOAST_X ((LCD_W - TOAST_W) / 2)
 #define TOAST_Y 12
-static LGFX_Sprite s_toast_spr(&lcd);
+static LGFX_Sprite s_toast_spr(sprite_parent);
 static uint8_t s_toast_alpha[TOAST_W * TOAST_H];
 static bool s_toast_on;   // blend the banner into pushed frames
 static char s_toast[48];
@@ -361,10 +367,13 @@ static void overlay_toast(uint16_t *strip, int y0, int lines) {
 
 // Waits for the SPI DMA by sleeping a tick at a time instead of spinning: the display task
 // outranks the decoder on core 1, and spinning through a 15 ms frame push stole that time from it.
+#if !MININAV_STOPWATCH
 static inline void dma_idle(bool yield) {
     if (yield) while (lcd.dmaBusy()) vTaskDelay(1);
     else lcd.waitDMA();
 }
+
+#endif
 
 static void push_frame(const uint16_t *fb, bool yield = true) {
     // Copy PSRAM -> internal strip, DMA it out while the next strip is copied.
@@ -373,11 +382,17 @@ static void push_frame(const uint16_t *fb, bool yield = true) {
         int lines = LCD_H - y < STRIP_LINES ? LCD_H - y : STRIP_LINES;
         memcpy(s_strip[which], fb + y * LCD_W, lines * LCD_W * 2);  // its last DMA finished before the previous push
         if (s_toast_on) overlay_toast(s_strip[which], y, lines);
+#if MININAV_STOPWATCH
+        stopwatch_push(y, lines, s_strip[which]);
+#else
         dma_idle(yield);
         lcd.pushImageDMA(0, y, LCD_W, lines, (lgfx::swap565_t *)s_strip[which]);
+#endif
         which ^= 1;
     }
+#if !MININAV_STOPWATCH
     dma_idle(yield);
+#endif
 }
 
 // ---- boot animation -------------------------------------------------------------------------
@@ -391,7 +406,7 @@ static void blend_frames(uint16_t *dst, const uint16_t *a, const uint16_t *b, in
 static void boot_animation(void) {
     // `base` holds what only grows (background + route so far), `frm` is base + this frame's pin,
     // ripple and title. Only new route segments are drawn per frame.
-    static LGFX_Sprite base(&lcd), frm(&lcd);
+    static LGFX_Sprite base(sprite_parent), frm(sprite_parent);
     uint16_t *base_buf = s_fb[NFB - 2], *frm_buf = s_fb[NFB - 1];
     s_last = NFB - 1;  // no video at boot, but keep the frame pool away from these anyway
     base.setColorDepth(16);
@@ -509,7 +524,9 @@ static void show_status(void) {
 }
 
 static void display_task(void *) {
+#if !MININAV_STOPWATCH
     lcd.startWrite();
+#endif
     boot_animation();
     int last_rot = g_app.rotation;
     for (;;) {
@@ -517,9 +534,11 @@ static void display_task(void *) {
         ulTaskNotifyTake(pdTRUE, s_toast_until ? pdMS_TO_TICKS(100) : portMAX_DELAY);
         if (g_app.rotation != last_rot) {
             last_rot = g_app.rotation;
+#if !MININAV_STOPWATCH
             lcd.endWrite();
             lcd.setRotation(last_rot);
             lcd.startWrite();
+#endif
             g_app.status_dirty = true;
         }
         int idx;
@@ -558,6 +577,13 @@ static void display_task(void *) {
     }
 }
 
+#if MININAV_STOPWATCH
+void board_poll_inputs() {
+    stopwatch_poll_buttons();
+    stopwatch_poll_touch(status_tap);
+}
+bool sd_ready() { return false; }
+#else
 // ---- IMU: auto-rotation --------------------------------------
 static uint8_t imu_addr;
 static float gx, gy, gz;
@@ -796,7 +822,12 @@ bool sd_ready(void) { return false; }
 static void sd_init(void) {}
 #endif
 
+#endif
+
 void board_init(void) {
+#if MININAV_STOPWATCH
+    stopwatch_init(LCD_W * STRIP_LINES * 2);
+#else
     gpio_config_t io = {};
     io.pin_bit_mask = 1ULL << PIN_BOOT;
     io.mode = GPIO_MODE_INPUT;
@@ -807,6 +838,7 @@ void board_init(void) {
     if (g_app.rotation != 1 && g_app.rotation != 3) g_app.rotation = 1;
     lcd.setRotation(g_app.rotation);
     lcd.setBrightness(255);
+#endif
 
     for (int i = 0; i < NFB; i++) {
         s_fb[i] = (uint16_t *)heap_caps_calloc(LCD_W * LCD_H, 2, MALLOC_CAP_SPIRAM);
@@ -820,9 +852,11 @@ void board_init(void) {
         s_strip[i] = (uint16_t *)heap_caps_malloc(LCD_W * STRIP_LINES * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         assert(s_strip[i]);
     }
+#if !MININAV_STOPWATCH
     imu_init();
     touch_init();
     sd_init();
+#endif
     g_app.status_dirty = true;
     xTaskCreatePinnedToCore(display_task, "display", 6144, NULL, 6, &s_display_task, 1);
 }

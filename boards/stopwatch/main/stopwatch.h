@@ -1,0 +1,7 @@
+#pragma once
+#include <stdint.h>
+
+void stopwatch_init(int max_transfer);
+void stopwatch_push(int y, int lines, const uint16_t *pixels);
+void stopwatch_poll_buttons();
+void stopwatch_poll_touch(void (*status_tap)(int, int));
