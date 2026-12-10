@@ -1,16 +1,20 @@
 #include "stopwatch.h"
 #include "app.h"
+#include "esp_check.h"
 #include "esp_log.h"
 #include "esp_err.h"
 #include "bsp/display.h"
 #include "bsp/touch.h"
 #include "bsp/m5stack_stopwatch.h"
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_io.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "esp_heap_caps.h"
 
 // Even origins meet CO5300 transfer alignment. All four viewport corners fit on the dial.
@@ -46,9 +50,46 @@ static void transfer(int x, int y, int w, int h, const uint16_t *pixels) {
     if (!xSemaphoreTake(completed, pdMS_TO_TICKS(1000))) ESP_ERROR_CHECK(ESP_ERR_TIMEOUT);
 }
 
+static esp_err_t wait_for_expander() {
+    // The BSP aborts on its first revision read. Test that same transaction first, without
+    // changing expander pins or the PMIC. An address ACK alone does not prove the read works.
+    const auto bus = bsp_i2c_get_handle();
+    i2c_device_config_t config = {};
+    config.device_address = BSP_IO_EXPANDER_ADDRESS;
+    config.scl_speed_hz = 100000;
+    i2c_master_dev_handle_t device;
+    ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(bus, &config, &device),
+                        "stopwatch", "Could not attach M5IOE1 readiness probe");
+
+    constexpr uint8_t revision_register = 0x02;
+    constexpr int max_attempts = 20;
+    uint8_t revision;
+    esp_err_t result;
+    for (int attempt = 1; attempt <= max_attempts; ++attempt) {
+        result = i2c_master_transmit_receive(device, &revision_register, 1, &revision, 1, 10);
+        if (result == ESP_OK) {
+            // Preserve the pinned driver's minimum gap before the BSP reads the revision.
+            esp_rom_delay_us(500);
+            ESP_LOGI("stopwatch", "M5IOE1 revision readable on attempt %d", attempt);
+            break;
+        }
+        ESP_LOGW("stopwatch", "M5IOE1 revision read attempt %d failed: %s",
+                 attempt, esp_err_to_name(result));
+        // The pinned IDF reports an incomplete synchronous transaction, including a NACK,
+        // as INVALID_STATE. Keep other errors and an exhausted retry budget fatal.
+        if (result != ESP_ERR_INVALID_STATE || attempt == max_attempts) break;
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    ESP_RETURN_ON_ERROR(i2c_master_bus_rm_device(device), "stopwatch",
+                        "Could not detach M5IOE1 readiness probe");
+    return result;
+}
+
 void stopwatch_init(int max_transfer) {
     completed = xSemaphoreCreateBinary();
-    if (!completed || !bsp_io_expander_init()) ESP_ERROR_CHECK(ESP_FAIL);
+    if (!completed) ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(wait_for_expander());
+    if (!bsp_io_expander_init()) ESP_ERROR_CHECK(ESP_FAIL);
     bsp_display_config_t config = {};
     config.max_transfer_sz = max_transfer;
     ESP_ERROR_CHECK(bsp_display_new_with_handles(&config, &lcd));
