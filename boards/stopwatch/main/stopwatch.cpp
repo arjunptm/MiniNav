@@ -62,7 +62,7 @@ static esp_err_t wait_for_expander() {
                         "stopwatch", "Could not attach M5IOE1 readiness probe");
 
     constexpr uint8_t revision_register = 0x02;
-    constexpr int max_attempts = 5;
+    constexpr int max_attempts = 20;
     uint8_t revision;
     esp_err_t result;
     for (int attempt = 1; attempt <= max_attempts; ++attempt) {
