@@ -7,3 +7,5 @@ Keep personal setup, paths, machine details, accessory identities, raw logs and 
 Use a focused branch and PR. Keep source changes independent across firmware projects. Preserve existing user changes. Merge only with explicit approval.
 
 For the StopWatch, use the separate boards/stopwatch CMake entry point and lockfile. Build both targets after shared display changes and compare embedded demo bytes. The circular panel backend uses the same 320 × 240 logical canvas as the decoder and status UI. Consult the README for controls and build commands.
+
+Use boards/stopwatch/BATTERY.md for the standalone battery candidate, its estimate and short physical check. Preserve the accepted M3 archive and the independently built M7 prototype.
