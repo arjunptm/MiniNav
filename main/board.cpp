@@ -528,6 +528,9 @@ static void display_task(void *) {
     lcd.startWrite();
 #endif
     boot_animation();
+#if MININAV_STOPWATCH
+    stopwatch_draw_battery();
+#endif
     int last_rot = g_app.rotation;
     for (;;) {
         // Sleep until there is work; wake every 100 ms only while a banner has to time out.
@@ -574,6 +577,9 @@ static void display_task(void *) {
             if (video && s_last >= 0) push_frame(s_fb[s_last]);
             else if (!video) push_frame(s_ui_buf);
         }
+#if MININAV_STOPWATCH
+        stopwatch_draw_battery();
+#endif
     }
 }
 
@@ -581,6 +587,7 @@ static void display_task(void *) {
 void board_poll_inputs() {
     stopwatch_poll_buttons();
     stopwatch_poll_touch(status_tap);
+    if (stopwatch_poll_battery() && s_display_task) xTaskNotifyGive(s_display_task);
 }
 bool sd_ready() { return false; }
 #else
