@@ -16,6 +16,10 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_heap_caps.h"
+#if MININAV_M7_SWITCHING
+#include "esp_ota_ops.h"
+#include "esp_system.h"
+#endif
 
 // Even origins meet CO5300 transfer alignment. All four viewport corners fit on the dial.
 static constexpr int X0 = ((BSP_LCD_H_RES - LCD_W) / 2) & ~1;
@@ -123,20 +127,72 @@ void stopwatch_push(int y, int lines, const uint16_t *pixels) {
     transfer(X0, Y0 + y, LCD_W, lines, pixels);
 }
 
+#if MININAV_M7_SWITCHING
+static void switch_to_keychain() {
+    const auto *running = esp_ota_get_running_partition();
+    const auto *target = esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+                                                  ESP_PARTITION_SUBTYPE_APP_OTA_0, "keychain");
+    const auto result = running && running->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1 &&
+                        target ? esp_ota_set_boot_partition(target) : ESP_ERR_NOT_FOUND;
+    if (result != ESP_OK) {
+        ESP_LOGW("stopwatch", "Keychain OS switch rejected: %s", esp_err_to_name(result));
+        display_toast("Switch failed");
+        return;
+    }
+    ESP_LOGI("stopwatch", "Owner selected Keychain OS");
+    esp_restart();
+}
+#endif
+
 void stopwatch_poll_buttons() {
     static const gpio_num_t pins[] = {BSP_BUTTON_KEYA_YELLOW_IO, BSP_BUTTON_KEYB_BLUE_IO};
     static bool raw[2], stable[2];
     static int64_t changed[2];
     const auto now = esp_timer_get_time();
+#if MININAV_M7_SWITCHING
+    const bool was_down[] = {stable[0], stable[1]};
+#endif
     for (int i = 0; i < 2; ++i) {
         const bool down = gpio_get_level(pins[i]) == 0;
         if (down != raw[i]) { raw[i] = down; changed[i] = now; }
         if (down != stable[i] && now - changed[i] >= 30000) {
             stable[i] = down;
+#if !MININAV_M7_SWITCHING
             if (down && i == 0) app_toggle_demo("Key A");
             if (down && i == 1) app_toggle_night("Key B");
+#endif
         }
     }
+#if MININAV_M7_SWITCHING
+    static bool armed, chord, chord_released, switch_on_release;
+    static int64_t chord_start;
+    const bool released = !raw[0] && !raw[1] && !stable[0] && !stable[1];
+    if (!armed) {
+        armed = released;
+        return;
+    }
+    const bool both_down = stable[0] && stable[1];
+    if (both_down && !chord_released) {
+        if (!chord) {
+            chord = true;
+            chord_start = now;
+        }
+    } else if (chord) {
+        if (!chord_released) {
+            chord_released = true;
+            switch_on_release = now - chord_start >= 2000000;
+        }
+        if (!released) return;
+        chord = false;
+        chord_released = false;
+        const bool confirmed = switch_on_release;
+        switch_on_release = false;
+        if (confirmed) switch_to_keychain();
+    } else {
+        if (was_down[0] && !stable[0]) app_toggle_demo("Key A");
+        if (was_down[1] && !stable[1]) app_toggle_night("Key B");
+    }
+#endif
 }
 
 void stopwatch_poll_touch(void (*status_tap)(int, int)) {
