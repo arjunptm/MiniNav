@@ -169,7 +169,7 @@ void stopwatch_draw_battery() {
     for (auto &pixel : pixels) pixel = 0;
 
     char text[5] = "--%";
-    if (percent >= 0) snprintf(text, sizeof text, "%u%%", static_cast<unsigned>(percent));
+    if (percent >= 0 && percent <= 100) snprintf(text, sizeof text, "%u%%", static_cast<unsigned>(percent));
     const int characters = text[3] ? 4 : text[2] ? 3 : 2;
     const int left = (width - (18 + characters * 8 - 2)) / 2;
     constexpr uint16_t gray = 0xf39c;  // RGB565 0x9cf3 in the panel's wire order.
