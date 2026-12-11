@@ -7,3 +7,5 @@ Keep personal setup, paths, machine details, accessory identities, raw logs and 
 Use a focused branch and PR. Keep source changes independent across firmware projects. Preserve existing user changes. Merge only with explicit approval.
 
 For the StopWatch, use the separate boards/stopwatch CMake entry point and lockfile. Build both targets after shared display changes and compare embedded demo bytes. The circular panel backend uses the same 320 × 240 logical canvas as the decoder and status UI. Consult the README for controls and build commands.
+
+Use boards/stopwatch/MICROPHONE.md for the standalone opt-in voice uplink experiment and its audio routing and memory gates. Keep it independent of the M7 commissioning and recovery images. Keep microphone PCM out of logs, fixtures and captures.

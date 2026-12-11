@@ -7,3 +7,7 @@ idf_component_register(
              esp_driver_gpio esp_driver_i2c esp_driver_usb_serial_jtag esp_lcd lwip
     EMBED_FILES "${shared}/demo.h264")
 target_compile_definitions(${COMPONENT_LIB} PRIVATE MININAV_STOPWATCH=1)
+if(CONFIG_MININAV_STOPWATCH_MIC)
+    target_sources(${COMPONENT_LIB} PRIVATE "stopwatch_mic.cpp")
+    target_link_libraries(${COMPONENT_LIB} PRIVATE idf::esp_driver_i2s)
+endif()

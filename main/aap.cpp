@@ -33,6 +33,12 @@
 #include "app.h"
 #include "pb.h"
 #include "aap_cert.h"
+#if CONFIG_MININAV_STOPWATCH_MIC
+#include <atomic>
+#include "mbedtls/platform_util.h"
+#include "aap_mic.h"
+#include "stopwatch_mic.h"
+#endif
 
 static const char *TAG = "aap";
 #ifndef CONFIG_AAM_SPEECH_AUDIO
@@ -85,6 +91,7 @@ static volatile bool s_encrypted;
 static volatile bool s_alive;            // session up and allowed to send
 static volatile bool s_sensor_open;
 static volatile int32_t s_video_session = 0;
+static volatile bool s_restart;   // board asked for a new session (layout change)
 static int32_t s_session_ids[NCH];
 static SemaphoreHandle_t s_tx_lock;      // one TLS context: every encrypt and decrypt holds this
 static uint8_t *s_rx_frame;
@@ -274,9 +281,26 @@ static bool recv_all(uint8_t *p, size_t n, int idle_ms, int body_ms) {
 // ---- sending ----------------------------------------------------------------------------------
 static bool is_control_type(uint16_t id) { return id >= 1 && id <= 26; }
 
-static bool send_message(uint8_t ch, uint16_t id, const uint8_t *payload, size_t len) {
-    if (s_sock < 0) return false;
-    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+#if CONFIG_MININAV_STOPWATCH_MIC
+static bool send_mic_frame(const uint8_t *header, const uint8_t *body, size_t size) {
+    const int64_t deadline = esp_timer_get_time() + 25000;
+    const uint8_t *parts[] = { header, body };
+    const size_t lengths[] = { 4, size };
+    for (unsigned i = 0; i < 2; ++i) {
+        size_t sent = 0;
+        while (sent < lengths[i] && esp_timer_get_time() < deadline) {
+            int n = send(s_sock, parts[i] + sent, lengths[i] - sent, MSG_DONTWAIT);
+            if (n > 0) sent += n;
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) vTaskDelay(1);
+            else return false;
+        }
+        if (sent != lengths[i]) return false;
+    }
+    return true;
+}
+#endif
+
+static bool send_message_locked(uint8_t ch, uint16_t id, const uint8_t *payload, size_t len) {
     uint8_t flags = F_FIRST | F_LAST;
     if (ch != CH_CONTROL && is_control_type(id)) flags |= F_CONTROL;
     uint8_t *plain = s_tx_buf + 4;
@@ -300,11 +324,32 @@ static bool send_message(uint8_t ch, uint16_t id, const uint8_t *payload, size_t
     if (ok && blen > 0xffff) { ESP_LOGE(TAG, "message too big (%u)", (unsigned)blen); ok = false; }
     if (ok) {
         uint8_t hdr[4] = { ch, flags, (uint8_t)(blen >> 8), (uint8_t)blen };
+#if CONFIG_MININAV_STOPWATCH_MIC
+        if (ch == CH_MIC) ok = send_mic_frame(hdr, body, blen);
+        else
+#endif
         ok = send_all(hdr, 4) && send_all(body, blen);
     }
+#if CONFIG_MININAV_STOPWATCH_MIC
+    if (ch == CH_MIC) {
+        mbedtls_platform_zeroize(plain, plen);
+        if (!ok) {
+            // A partial frame or advanced TLS state cannot be reused.
+            shutdown(s_sock, SHUT_RDWR);
+            s_alive = false;
+        }
+    }
+#endif
 #if CONFIG_AAM_LOG_MESSAGES
     ESP_LOGI(TAG, "TX ch %d id 0x%04X len %u", ch, id, (unsigned)len);
 #endif
+    return ok;
+}
+
+static bool send_message(uint8_t ch, uint16_t id, const uint8_t *payload, size_t len) {
+    if (s_sock < 0) return false;
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    const bool ok = send_message_locked(ch, id, payload, len);
     xSemaphoreGive(s_tx_lock);
     return ok;
 }
@@ -313,6 +358,156 @@ static bool send_pb(uint8_t ch, uint16_t id, const pb_w *w) {
     if (w->overflow) { ESP_LOGE(TAG, "protobuf overflow for 0x%04X", id); return false; }
     return send_message(ch, id, w->buf, w->len);
 }
+
+#if CONFIG_MININAV_STOPWATCH_MIC
+static aap_mic::Session s_mic;  // protected by s_tx_lock
+static std::atomic<uint32_t> s_mic_requested;  // cancellation observed between short hardware reads
+static TaskHandle_t s_mic_task;
+static bool s_mic_channel;  // AAP receive task only
+
+static void mic_retire_locked() {
+    s_mic_requested.store(0);
+    s_mic.close();
+}
+
+static void mic_cancel() {
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    mic_retire_locked();
+    xSemaphoreGive(s_tx_lock);
+}
+
+static bool mic_reply_locked(int status) {
+    if (s_sock < 0 || !s_alive || !s_encrypted) return false;
+    uint8_t b[24]; pb_w w; pb_init(&w, b, sizeof b);
+    pb_int(&w, 1, status);
+    pb_varint(&w, 2, s_mic.id);
+    return send_message_locked(CH_MIC, MEDIA_MIC_RESPONSE, b, w.len);
+}
+
+static void mic_handle(uint16_t id, const uint8_t *p, size_t len) {
+    if (id == MEDIA_SETUP) {
+        uint8_t b[16]; pb_w w; pb_init(&w, b, sizeof b);
+        pb_varint(&w, 1, 2);  // ready
+        pb_varint(&w, 2, 1);
+        pb_varint(&w, 3, 0);
+        send_pb(CH_MIC, MEDIA_CONFIG, &w);
+        return;
+    }
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    if (id == MEDIA_MIC_REQUEST) {
+        const auto open = pb_get_int(p, len, 1, -1);
+        const auto window = pb_get_int(p, len, 4, 0);
+        if (open == 0) {
+            mic_retire_locked();
+            mic_reply_locked(0);
+        } else if (open != 1 || s_restart || !s_alive || !s_mic_task || !s_mic.open(window)) {
+            mic_retire_locked();
+            mic_reply_locked(-1);
+        } else if (s_mic.streaming) {
+            if (!mic_reply_locked(0)) mic_retire_locked();
+        } else {
+            s_mic_requested.store(s_mic.id);
+            xTaskNotifyGive(s_mic_task);
+        }
+    } else if (id == MEDIA_ACK) {
+        s_mic.ack(pb_get_int(p, len, 1, -1), pb_get_int(p, len, 2, 0));
+    } else if (id == MEDIA_STOP) {
+        mic_retire_locked();
+    }
+    xSemaphoreGive(s_tx_lock);
+}
+
+static void mic_task(void *) {
+    constexpr size_t bytes = aap_mic::timestamp_bytes + aap_mic::pcm_bytes;
+    constexpr size_t memory_floor = 8 * 1024;
+    constexpr uint32_t internal_ram = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    constexpr auto chunk_us = aap_mic::pcm_bytes * 1000000ULL / (2 * aap_mic::sample_rate);
+    constexpr auto read_us = stopwatch_mic_read_bytes * 1000000ULL / (2 * aap_mic::sample_rate);
+    static_assert(aap_mic::pcm_bytes % stopwatch_mic_read_bytes == 0);
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        const uint32_t session = s_mic_requested.load();
+        if (!session) continue;
+
+        auto *packet = static_cast<uint8_t *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM));
+        const auto before = heap_caps_get_free_size(internal_ram);
+        const bool prepared = packet && before >= 11 * 1024 && stopwatch_mic_prepare();
+        const auto active = heap_caps_get_free_size(internal_ram);
+        const bool enough_memory = active >= memory_floor;
+        if (prepared && !enough_memory) stopwatch_mic_stop();
+        bool running = false;
+        xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+        if (s_mic_requested.load() == session) {
+            const bool enabled = prepared && enough_memory && s_alive && stopwatch_mic_enable();
+            running = enabled && mic_reply_locked(0);
+            s_mic.streaming = running;
+            if (!running) {
+                if (!enabled) mic_reply_locked(-1);
+                mic_retire_locked();
+            }
+        }
+        xSemaphoreGive(s_tx_lock);
+
+        unsigned packets = 0, skipped = 0;
+        const int64_t started = esp_timer_get_time();
+        int64_t last_sent = started;
+        uint64_t next_timestamp = 0;
+        const char *result = running ? "closed" : "unavailable";
+        for (size_t used = 0; running && s_mic_requested.load() == session;) {
+            const auto now = esp_timer_get_time();
+            if (now - started >= 30000000 || now - last_sent >= 1000000) {
+                result = "capture or send limit";
+                break;
+            }
+            if (!stopwatch_mic_read(packet + aap_mic::timestamp_bytes + used)) {
+                result = "capture read failed";
+                break;
+            }
+            if (!next_timestamp) {
+                next_timestamp = esp_timer_get_time() - read_us;
+            }
+            used += stopwatch_mic_read_bytes;
+            if (used != aap_mic::pcm_bytes) continue;
+            aap_mic::write_timestamp(packet, next_timestamp);
+            next_timestamp += chunk_us;
+            used = 0;
+            if (xSemaphoreTake(s_tx_lock, pdMS_TO_TICKS(4)) != pdTRUE) {
+                ++skipped;
+                continue;
+            }
+            if (s_mic.can_send(session) && s_alive && s_encrypted && s_sock >= 0) {
+                if (send_message_locked(CH_MIC, MEDIA_DATA, packet, bytes)) {
+                    ++s_mic.unacked;
+                    ++packets;
+                    last_sent = esp_timer_get_time();
+                } else {
+                    result = "send failed";
+                    mic_retire_locked();
+                }
+            } else {
+                ++skipped;
+            }
+            xSemaphoreGive(s_tx_lock);
+        }
+        stopwatch_mic_stop();
+        xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+        if (s_mic_requested.load() == session) {
+            mic_retire_locked();
+            mic_reply_locked(-1);
+        }
+        xSemaphoreGive(s_tx_lock);
+        if (packet) {
+            mbedtls_platform_zeroize(packet, bytes);
+            free(packet);
+        }
+        ESP_LOGI(TAG, "mic %s: %u packets, %u skipped; internal before/active/after %u/%u/%u, low %u, stack low %u",
+                 result, packets, skipped, static_cast<unsigned>(before), static_cast<unsigned>(active),
+                 static_cast<unsigned>(heap_caps_get_free_size(internal_ram)),
+                 static_cast<unsigned>(heap_caps_get_minimum_free_size(internal_ram)),
+                 static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+    }
+}
+#endif
 
 // ---- outgoing messages --------------------------------------------------------------------
 static void send_video_focus(int mode, bool unsolicited) {
@@ -419,8 +614,8 @@ static void add_audio_sink(pb_w *w, int ch, int stream_type, int rate, int chann
 
 // Android Auto's newer car service aborts setup right after discovery when a head unit without
 // a microphone claims to be anything but a motorcycle (Open Headunit, VehicleTypePolicy.kt), and a
-// motorcycle only gets two-wheeler directions. So the board announces a microphone and claims a
-// car; mic requests are declined (no mic on this board, the phone's own mic is not used).
+// motorcycle only gets two-wheeler directions. The car profile announces a microphone. The
+// default build declines capture; the opt-in StopWatch build can accept a session.
 // The phone keeps the type it first stored for a vehicle id, hence a fresh id per type.
 #if CONFIG_AAM_MOTORCYCLE
 #define VEHICLE_ID "MININAV0002-moto"
@@ -484,7 +679,7 @@ static void send_service_discovery_response(void) {
         add_audio_sink(&w, CH_MEDIA_AUDIO, 3, 48000, 2);
     }
 
-    // microphone source (16 kHz mono PCM); requests to open it are declined
+    // Microphone source (16 kHz mono PCM).
     if (VEHICLE_TYPE != 3) {
         pb_init(&y, b, sizeof b); pb_varint(&y, 1, 16000); pb_varint(&y, 2, 16); pb_varint(&y, 3, 1);
         pb_init(&x, a, sizeof a); pb_varint(&x, 1, 1); pb_msg(&x, 2, &y);
@@ -575,11 +770,13 @@ static inline void log_message(uint8_t ch, uint16_t id, const uint8_t *p, size_t
 }
 
 static bool s_bye;
-static volatile bool s_restart;   // board asked for a new session (layout change)
 
 void aap_restart_session(void) {
     if (!s_alive || g_app.stage < STAGE_DISCOVERY) return;  // not connected: the next session uses the new layout anyway
     s_restart = true;
+#if CONFIG_MININAV_STOPWATCH_MIC
+    mic_cancel();
+#endif
     uint8_t b[4]; pb_w w; pb_init(&w, b, sizeof b); pb_varint(&w, 1, 1);  // USER_SELECTION
     send_pb(CH_CONTROL, MSG_BYEBYE_REQUEST, &w);
     ESP_LOGI(TAG, "bye-bye sent to switch the layout");
@@ -594,13 +791,27 @@ static void handle_message(uint8_t ch, uint8_t flags, const uint8_t *msg, size_t
 
     // Channel open requests arrive on the channel being opened, flagged control-type.
     if (id == MSG_CHANNEL_OPEN_REQUEST && (ch != CH_CONTROL || (flags & F_CONTROL))) {
+#if CONFIG_MININAV_STOPWATCH_MIC
+        if (ch == CH_MIC && !(flags & F_ENCRYPTED)) return;
+#endif
         uint8_t b[4]; pb_w w; pb_init(&w, b, sizeof b); pb_int(&w, 1, 0);
-        send_pb(ch, MSG_CHANNEL_OPEN_RESPONSE, &w);
+        const bool replied = send_pb(ch, MSG_CHANNEL_OPEN_RESPONSE, &w);
+#if CONFIG_MININAV_STOPWATCH_MIC
+        if (ch == CH_MIC) s_mic_channel = replied;
+#else
+        (void)replied;
+#endif
         ESP_LOGD(TAG, "channel %d open", ch);
         if (ch == CH_SENSOR) { s_sensor_open = true; send_driving_status(); }
         return;
     }
-    if (id == MSG_CHANNEL_CLOSE && ch != CH_CONTROL) { ESP_LOGI(TAG, "channel %d closed", ch); return; }
+    if (id == MSG_CHANNEL_CLOSE && ch != CH_CONTROL) {
+#if CONFIG_MININAV_STOPWATCH_MIC
+        if (ch == CH_MIC) { s_mic_channel = false; mic_cancel(); }
+#endif
+        ESP_LOGI(TAG, "channel %d closed", ch);
+        return;
+    }
 
     if (ch == CH_CONTROL) {
         switch (id) {
@@ -637,6 +848,9 @@ static void handle_message(uint8_t ch, uint8_t flags, const uint8_t *msg, size_t
             return;
         }
         case MSG_BYEBYE_REQUEST: {
+#if CONFIG_MININAV_STOPWATCH_MIC
+            mic_cancel();
+#endif
             ESP_LOGW(TAG, "phone said bye-bye (reason %d)", (int)pb_get_int(p, len, 1, 0));
             uint8_t b[1]; pb_w w; pb_init(&w, b, sizeof b);
             send_pb(CH_CONTROL, MSG_BYEBYE_RESPONSE, &w);
@@ -672,6 +886,9 @@ static void handle_message(uint8_t ch, uint8_t flags, const uint8_t *msg, size_t
     }
 
     if (ch == CH_MIC) {
+#if CONFIG_MININAV_STOPWATCH_MIC
+        if (s_mic_channel && (flags & F_ENCRYPTED)) mic_handle(id, p, len);
+#else
         if (id == MEDIA_MIC_REQUEST) {
             bool open = pb_get_int(p, len, 1, 0) != 0;
             static int32_t mic_session;
@@ -682,6 +899,7 @@ static void handle_message(uint8_t ch, uint8_t flags, const uint8_t *msg, size_t
             pb_int(&w, 2, mic_session);
             send_pb(CH_MIC, MEDIA_MIC_RESPONSE, &w);
         }
+#endif
         return;
     }
 
@@ -836,6 +1054,9 @@ static void say_goodbye(void) {
 }
 
 static void run_session(void) {
+#if CONFIG_MININAV_STOPWATCH_MIC
+    s_mic_channel = false;
+#endif
     s_encrypted = false;
     s_alive = true;
     s_sensor_open = false;
@@ -889,6 +1110,10 @@ static void run_session(void) {
             handle_message(h.ch, h.flags, a.buf, a.len);
         }
     }
+#if CONFIG_MININAV_STOPWATCH_MIC
+    mic_cancel();
+    s_mic_channel = false;
+#endif
     if (s_restart) app_set_error("Switching layout...");  // the phone may just close instead of answering
     else if (s_bye) app_set_error("Phone ended Android Auto");
     else if (s_encrypted) say_goodbye();
@@ -1025,6 +1250,10 @@ void aap_start(void) {
     ta.name = "focus";
     esp_timer_create(&ta, &s_focus_timer);
     if (!tls_init()) { app_set_error("TLS init failed"); return; }
+#if CONFIG_MININAV_STOPWATCH_MIC
+    if (xTaskCreatePinnedToCore(mic_task, "mic", 4096, nullptr, 6, &s_mic_task, 0) != pdPASS)
+        ESP_LOGW(TAG, "Microphone task unavailable");
+#endif
 #if CONFIG_AAM_SERIAL_TRANSPORT
     s_ser_rx = xStreamBufferCreateWithCaps(64 * 1024, 1, MALLOC_CAP_SPIRAM);
     xTaskCreatePinnedToCore(ser_reader_task, "ser_rx", 4096, NULL, 9, NULL, 0);

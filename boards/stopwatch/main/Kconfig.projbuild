@@ -1,1 +1,9 @@
 rsource "../../../main/Kconfig.projbuild"
+
+config MININAV_STOPWATCH_MIC
+    bool "Experimental StopWatch Android Auto microphone"
+    default n
+    depends on !AAM_MOTORCYCLE && !AAM_SPEECH_AUDIO && !AAM_SERIAL_TRANSPORT
+    help
+        Allow session-scoped voice capture over the existing Android Auto link.
+        Use on a trusted phone network. Keep Bluetooth audio output on the phone.
