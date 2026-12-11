@@ -13,6 +13,9 @@
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "app.h"
+#if MININAV_M7_SWITCHING
+#include "esp_ota_ops.h"
+#endif
 
 static const char *TAG = "main";
 aam_state_t g_app;
@@ -39,9 +42,17 @@ void app_set_error(const char *fmt, ...) {
     display_request_status();
 }
 
+static esp_err_t open_prefs(nvs_open_mode_t mode, nvs_handle_t *handle) {
+#if MININAV_M7_SWITCHING
+    return nvs_open_from_partition("mini_prefs", "mininav", mode, handle);
+#else
+    return nvs_open("mininav", mode, handle);
+#endif
+}
+
 static void save_prefs(void) {
     nvs_handle_t h;
-    if (nvs_open("mininav", NVS_READWRITE, &h) != ESP_OK) return;
+    if (open_prefs(NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_u8(h, "night", g_app.night);
     nvs_set_u8(h, "touch", g_app.touch_enabled);
     nvs_set_u8(h, "full", g_app.full_screen);
@@ -132,9 +143,12 @@ extern "C" void app_main(void) {
         nvs_flash_erase();
         nvs_flash_init();
     }
+#if MININAV_M7_SWITCHING
+    ESP_ERROR_CHECK(nvs_flash_init_partition("mini_prefs"));
+#endif
     g_app.full_screen = true;   // defaults; saved settings override
     nvs_handle_t h;
-    if (nvs_open("mininav", NVS_READONLY, &h) == ESP_OK) {
+    if (open_prefs(NVS_READONLY, &h) == ESP_OK) {
         uint8_t v = 0;
         if (nvs_get_u8(h, "night", &v) == ESP_OK) g_app.night = v;
         if (nvs_get_u8(h, "touch", &v) == ESP_OK) g_app.touch_enabled = v;
@@ -164,6 +178,14 @@ extern "C" void app_main(void) {
     demo_start();
     aap_start();
     net_start();
+#if MININAV_M7_SWITCHING
+    esp_ota_img_states_t state;
+    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+        state == ESP_OTA_IMG_PENDING_VERIFY) {
+        ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
+        ESP_LOGI(TAG, "MiniNav startup confirmed");
+    }
+#endif
     ESP_LOGI(TAG, "up: internal RAM %u KB free, PSRAM %u KB free",
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >> 10),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >> 10));
