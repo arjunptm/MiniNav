@@ -13,6 +13,7 @@
 #include "driver/gpio.h"
 #include "app.h"
 #include "ui_fonts.h"
+#include "screenshot_row.h"
 #if CONFIG_AAM_DUMP_H264
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
@@ -508,13 +509,21 @@ static void boot_animation(void) {
 // rows, for tools/screenshot.py. Lets the UI be checked from the Mac without a camera.
 void display_dump(void) {
     const uint16_t *fb = (g_app.stage >= STAGE_VIDEO || g_app.demo) && s_last >= 0 ? s_fb[s_last] : s_ui_buf;
-    static char line[LCD_W * 4 + 16];
+    if (!fb) return;
+    static_assert(LCD_H <= 1000, "SHOT row index exceeds three digits");
+    // Keep one puts() per row. Allocate only for a capture, with no DRAM fallback.
+    auto *line = static_cast<char *>(
+        heap_caps_malloc(screenshot::row_bytes(LCD_W), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!line) {
+        ESP_LOGW(TAG, "Screenshot unavailable (no PSRAM scratch)");
+        return;
+    }
     for (int y = 0; y < LCD_H; y++) {
-        int n = sprintf(line, "SHOT %03d ", y);
-        for (int x = 0; x < LCD_W; x++) n += sprintf(line + n, "%04X", fb[y * LCD_W + x]);
-        puts(line);
+        screenshot::format_row(line, y, fb + y * LCD_W, LCD_W);
+        if (puts(line) == EOF) break;
         if ((y & 15) == 15) vTaskDelay(1);
     }
+    heap_caps_free(line);
 }
 
 static void show_status(void) {
