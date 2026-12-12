@@ -18,9 +18,9 @@ inline void format_row(char *out, unsigned y, const uint16_t *pixels, size_t wid
     out[2] = 'O';
     out[3] = 'T';
     out[4] = ' ';
-    out[5] = '0' + y / 100;
-    out[6] = '0' + (y / 10) % 10;
-    out[7] = '0' + y % 10;
+    out[5] = static_cast<char>('0' + y / 100);
+    out[6] = static_cast<char>('0' + (y / 10) % 10);
+    out[7] = static_cast<char>('0' + y % 10);
     out[8] = ' ';
     out += prefix_size;
     for (size_t x = 0; x < width; ++x) {
