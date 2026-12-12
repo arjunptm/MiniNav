@@ -382,16 +382,14 @@ static void mic_log_heap(const char *phase, const aap_mic::Heap &heap) {
 struct MicAllocFailure { size_t bytes; uint32_t caps; };
 static MicAllocFailure s_mic_failures[8];
 static unsigned s_mic_failures_used, s_mic_alloc_dropped;
-static std::atomic<unsigned> s_mic_alloc_scope;
+static bool s_mic_alloc_scope;
 static portMUX_TYPE s_mic_alloc_lock = portMUX_INITIALIZER_UNLOCKED;
-static_assert(std::atomic<unsigned>::is_always_lock_free);
 
 // The heap calls this on the allocation path, potentially from either core. Never
 // allocate, log, take a blocking lock, or retain data from the failed allocation.
 static void IRAM_ATTR mic_alloc_failed(size_t bytes, uint32_t caps, const char *) {
-    if (!s_mic_alloc_scope.load()) return;
     portENTER_CRITICAL_SAFE(&s_mic_alloc_lock);
-    if (s_mic_alloc_scope.load()) {
+    if (s_mic_alloc_scope) {
         if (s_mic_failures_used < sizeof(s_mic_failures) / sizeof(s_mic_failures[0])) {
             s_mic_failures[s_mic_failures_used++] = {bytes, caps};
         } else {
@@ -402,8 +400,8 @@ static void IRAM_ATTR mic_alloc_failed(size_t bytes, uint32_t caps, const char *
 }
 
 static void mic_log_alloc_failures() {
-    s_mic_alloc_scope.store(0);
     portENTER_CRITICAL(&s_mic_alloc_lock);
+    s_mic_alloc_scope = false;
     const unsigned used = s_mic_failures_used;
     const unsigned dropped = s_mic_alloc_dropped;
     s_mic_failures_used = 0;
@@ -479,7 +477,9 @@ static void mic_task(void *) {
         const uint32_t session = s_mic_requested.load();
         if (!session) continue;
 
-        s_mic_alloc_scope.store(1);
+        portENTER_CRITICAL(&s_mic_alloc_lock);
+        s_mic_alloc_scope = true;
+        portEXIT_CRITICAL(&s_mic_alloc_lock);
         const auto before = mic_heap();
         const bool admit = before.allows_preparation();
         auto *packet = admit ? static_cast<uint8_t *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) : nullptr;
@@ -491,6 +491,8 @@ static void mic_task(void *) {
         bool running = false;
         bool rx_enabled = false;
         auto active = prepared;
+        auto before_send = active;
+        bool sampled_send = false;
         const char *result = !admit ? "headroom before setup" : !packet ? "packet unavailable" :
                              !rx_ready ? "RX unavailable" : !codec_attempted ? "headroom or cancellation after RX" :
                              !codec_ready ? "codec unavailable" : "headroom or cancellation before start";
@@ -535,7 +537,9 @@ static void mic_task(void *) {
                 continue;
             }
             if (s_mic.can_send(session) && s_alive && s_encrypted && s_sock >= 0) {
-                if (!mic_heap().allows_capture()) {
+                before_send = mic_heap();
+                sampled_send = true;
+                if (!before_send.allows_capture()) {
                     s_mic.streaming = false;
                     result = "headroom during capture";
                     xSemaphoreGive(s_tx_lock);
@@ -576,6 +580,7 @@ static void mic_task(void *) {
         if (packet) mic_log_heap("after RX preparation", after_rx);
         if (codec_attempted) mic_log_heap("after codec preparation", prepared);
         if (rx_enabled) mic_log_heap("active", active);
+        if (sampled_send) mic_log_heap("last send check", before_send);
         mic_log_heap("after cleanup", after);
         ESP_LOGI(TAG, "mic %s: %u packets, %u skipped; shutdown=%s, internal lifetime low %u, stack low %u",
                  result, packets, skipped, shutdown_ok ? "ok" : "failed",
