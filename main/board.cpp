@@ -23,6 +23,9 @@ static const char *TAG = "board";
 
 #if MININAV_STOPWATCH
 #include "stopwatch.h"
+#ifdef C152_STRIPS
+#include "strip_transfer.h"
+#endif
 static lgfx::LGFX_Device *const sprite_parent = nullptr;
 #else
 // ---- pins (Waveshare ESP32-S3-Touch-LCD-2.8 demo code) ----------------------
@@ -106,12 +109,65 @@ static auto *const sprite_parent = &lcd;
 #define NFB 4
 #define STRIP_LINES 16
 static uint16_t *s_fb[NFB];
+#if MININAV_STOPWATCH && defined(C152_STRIPS)
+static uint16_t *s_strip[C152_STRIPS];
+#else
 static uint16_t *s_strip[2];          // internal DMA-capable bounce buffers
+#endif
 static volatile int s_pending = -1;   // index waiting for the display task
 static volatile int s_showing = -1;   // index being pushed
 static volatile int s_last = -1;      // last frame on screen: kept intact so it can be re-pushed
 static portMUX_TYPE s_fb_lock = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_display_task;
+
+#if MININAV_STOPWATCH && defined(C152_STRIPS)
+// Only newly submitted video/demo frames, excluding status and banner redraws.
+struct FrameStats {
+    unsigned frames, total_us, max_us, gaps, bins[64];
+};
+static FrameStats stats;
+static void frame_done(int64_t start) {
+    static int64_t previous;
+    const int64_t now = esp_timer_get_time();
+    const unsigned duration = now - start;
+    const int64_t bin = (now - previous) / 4000;
+    portENTER_CRITICAL(&s_fb_lock);
+    ++stats.frames;
+    stats.total_us += duration;
+    if (duration > stats.max_us) stats.max_us = duration;
+    if (previous) {
+        ++stats.gaps;
+        ++stats.bins[bin < 63 ? bin : 63];
+    }
+    portEXIT_CRITICAL(&s_fb_lock);
+    previous = now;
+}
+
+void strip_stats(const char *phase) {
+    portENTER_CRITICAL(&s_fb_lock);
+    FrameStats sample = stats;
+    stats = {};
+    portEXIT_CRITICAL(&s_fb_lock);
+    unsigned p95 = 0, count = 0;
+    for (unsigned i = 0; i < 64 && count * 100 < sample.gaps * 95; ++i) {
+        count += sample.bins[i];
+        p95 = (i + 1) * 4;
+    }
+    ESP_LOGI(TAG, "[strip] %s n=%d frames=%u mean_us=%u max_us=%u gap95_ms=%u",
+             phase, C152_STRIPS, sample.frames, sample.frames ? sample.total_us / sample.frames : 0,
+             sample.max_us, p95);
+    auto heap = [](const char *name, uint32_t caps) {
+        multi_heap_info_t info;
+        heap_caps_get_info(&info, caps);
+        ESP_LOGI(TAG, "[strip] %s free=%u largest=%u low=%u", name,
+                 (unsigned)info.total_free_bytes, (unsigned)info.largest_free_block,
+                 (unsigned)info.minimum_free_bytes);
+    };
+    heap("int8", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    heap("dma8", MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    heap("psram", MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+#endif
 
 uint16_t *display_acquire_frame(void) {
     portENTER_CRITICAL(&s_fb_lock);
@@ -376,6 +432,13 @@ static inline void dma_idle(bool yield) {
 #endif
 
 static void push_frame(const uint16_t *fb, bool yield = true) {
+#if MININAV_STOPWATCH && defined(C152_STRIPS)
+    (void)yield;
+    c152::frame<LCD_W, STRIP_LINES>(fb, LCD_H, s_strip,
+        [](uint16_t *pixels, int y, int lines) {
+            if (s_toast_on) overlay_toast(pixels, y, lines);
+        }, stopwatch_push);
+#else
     // Copy PSRAM -> internal strip, DMA it out while the next strip is copied.
     int which = 0;
     for (int y = 0; y < LCD_H; y += STRIP_LINES) {
@@ -392,6 +455,7 @@ static void push_frame(const uint16_t *fb, bool yield = true) {
     }
 #if !MININAV_STOPWATCH
     dma_idle(yield);
+#endif
 #endif
 }
 
@@ -551,7 +615,13 @@ static void display_task(void *) {
         portEXIT_CRITICAL(&s_fb_lock);
         bool video = g_app.stage >= STAGE_VIDEO || g_app.demo;
         if (idx >= 0 && video) {
+#if MININAV_STOPWATCH && defined(C152_STRIPS)
+            const int64_t start = esp_timer_get_time();
+#endif
             push_frame(s_fb[idx]);
+#if MININAV_STOPWATCH && defined(C152_STRIPS)
+            frame_done(start);
+#endif
             s_last = idx;
         }
         if (idx >= 0) {
@@ -855,10 +925,13 @@ void board_init(void) {
     assert(s_ui_buf);
     s_ui.setColorDepth(16);
     s_ui.setBuffer(s_ui_buf, LCD_W, LCD_H, 16);
-    for (int i = 0; i < 2; i++) {
-        s_strip[i] = (uint16_t *)heap_caps_malloc(LCD_W * STRIP_LINES * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-        assert(s_strip[i]);
+    for (auto &strip : s_strip) {
+        strip = (uint16_t *)heap_caps_malloc(LCD_W * STRIP_LINES * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        assert(strip);
     }
+#if MININAV_STOPWATCH && defined(C152_STRIPS)
+    strip_stats("allocated");
+#endif
 #if !MININAV_STOPWATCH
     imu_init();
     touch_init();

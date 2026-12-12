@@ -114,6 +114,10 @@ static void stats(void) {
     if (now - last < 10000000) return;  // every 10 s
     float sec = (now - last) / 1e6f;
     last = now;
+#if MININAV_STOPWATCH && defined(C152_STRIPS)
+    extern void strip_stats(const char *);
+    strip_stats(g_app.demo ? "demo" : stage_name(g_app.stage));
+#endif
     uint32_t f = g_vid_frames - f0, dec = g_vid_decode_us - dec0, sc = g_vid_scale_us - sc0;
     uint32_t rx = g_aap_rx_bytes - rx0, dc = g_aap_decrypt_us - dc0, fr = g_aap_frames - fr0, dr = g_vid_dropped - d0;
     f0 = g_vid_frames; d0 = g_vid_dropped; dec0 = g_vid_decode_us; sc0 = g_vid_scale_us;

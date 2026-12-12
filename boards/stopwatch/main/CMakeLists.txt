@@ -7,3 +7,10 @@ idf_component_register(
              esp_driver_gpio esp_driver_i2c esp_driver_usb_serial_jtag esp_lcd lwip
     EMBED_FILES "${shared}/demo.h264")
 target_compile_definitions(${COMPONENT_LIB} PRIVATE MININAV_STOPWATCH=1)
+set(C152_STRIP_EXPERIMENT "off" CACHE STRING "Instrumented C152 DMA strip count (off, 2 or 1)")
+if(NOT C152_STRIP_EXPERIMENT STREQUAL "off")
+    if(NOT C152_STRIP_EXPERIMENT MATCHES "^[12]$")
+        message(FATAL_ERROR "C152_STRIP_EXPERIMENT must be off, 2 or 1")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE C152_STRIPS=${C152_STRIP_EXPERIMENT})
+endif()

@@ -1,4 +1,7 @@
 #include "stopwatch.h"
+#ifdef C152_STRIPS
+#include "strip_transfer.h"
+#endif
 #include "app.h"
 #include "esp_check.h"
 #include "esp_attr.h"
@@ -50,9 +53,23 @@ static bool on_color_done(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data
 }
 
 static void transfer(int x, int y, int w, int h, const uint16_t *pixels) {
+#ifdef C152_STRIPS
+    esp_err_t err = ESP_OK;
+    auto result = c152::transfer(
+        [] { return xSemaphoreTake(completed, 0) == pdTRUE; },
+        [&] {
+            err = esp_lcd_panel_draw_bitmap(lcd.panel, x, y, x + w, y + h, pixels);
+            return err == ESP_OK;
+        },
+        [] { return xSemaphoreTake(completed, pdMS_TO_TICKS(1000)) == pdTRUE; });
+    ESP_ERROR_CHECK(err);
+    if (result == c152::Result::timeout) ESP_ERROR_CHECK(ESP_ERR_TIMEOUT);
+    if (result != c152::Result::complete) ESP_ERROR_CHECK(ESP_ERR_INVALID_STATE);
+#else
     ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(lcd.panel, x, y, x + w, y + h, pixels));
     // Never reuse the DMA source while the panel IO still owns it.
     if (!xSemaphoreTake(completed, pdMS_TO_TICKS(1000))) ESP_ERROR_CHECK(ESP_ERR_TIMEOUT);
+#endif
 }
 
 static esp_err_t wait_for_expander() {
