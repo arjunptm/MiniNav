@@ -13,6 +13,7 @@
 #include "driver/gpio.h"
 #include "app.h"
 #include "ui_fonts.h"
+#include "banner_coverage.h"
 #if CONFIG_AAM_DUMP_H264
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
@@ -297,12 +298,8 @@ static void render_status(void) {
 // ---- toast: a soft pill blended into every frame on its way to the LCD ---------------------
 // (drawing it over the frame afterwards flickered). Colour sprite + an analytic alpha mask, so the
 // rounded edges blend into whatever is underneath without fringes.
-#define TOAST_W 200
-#define TOAST_H 36
-#define TOAST_X ((LCD_W - TOAST_W) / 2)
-#define TOAST_Y 12
 static LGFX_Sprite s_toast_spr(sprite_parent);
-static uint8_t s_toast_alpha[TOAST_W * TOAST_H];
+static banner::Coverage s_toast_alpha;
 static bool s_toast_on;   // blend the banner into pushed frames
 static char s_toast[48];
 static volatile uint32_t s_toast_until;   // millis() deadline, 0 = none
@@ -321,23 +318,14 @@ static void render_toast(void) {
     if (!s_toast_spr.getBuffer()) {
         s_toast_spr.setColorDepth(16);
         s_toast_spr.setPsram(true);   // internal RAM is tight
-        s_toast_spr.createSprite(TOAST_W, TOAST_H);
-        // pill coverage: distance to a stadium shape, 1 px soft edge
-        const float rad = TOAST_H / 2.0f;
-        for (int y = 0; y < TOAST_H; y++)
-            for (int x = 0; x < TOAST_W; x++) {
-                float px = x + 0.5f, py = y + 0.5f;
-                float qx = px < rad ? rad - px : px > TOAST_W - rad ? px - (TOAST_W - rad) : 0;
-                float qy = py - rad;
-                float d = sqrtf(qx * qx + qy * qy) - rad;   // < 0 inside
-                s_toast_alpha[y * TOAST_W + x] = (uint8_t)(clamp01(0.5f - d) * 235);  // a touch see-through
-            }
+        s_toast_spr.createSprite(banner::width, banner::height);
+        s_toast_alpha.generate();
     }
     s_toast_spr.fillScreen(c888(0x1E2940));
     s_toast_spr.loadFont(FONT_TITLE);
     s_toast_spr.setTextDatum(lgfx::middle_center);
     s_toast_spr.setTextColor(c888(0xFFFFFF));
-    s_toast_spr.drawString(s_toast, TOAST_W / 2, TOAST_H / 2 + 1);
+    s_toast_spr.drawString(s_toast, banner::width / 2, banner::height / 2 + 1);
     s_toast_spr.unloadFont();
 }
 
@@ -352,17 +340,8 @@ static inline uint16_t blend565s(uint16_t dst, uint16_t src, int a) {  // both b
 }
 
 static void overlay_toast(uint16_t *strip, int y0, int lines) {
-    const uint16_t *src = (const uint16_t *)s_toast_spr.getBuffer();
-    if (!src) return;
-    for (int l = 0; l < lines; l++) {
-        int ty = y0 + l - TOAST_Y;
-        if (ty < 0 || ty >= TOAST_H) continue;
-        const uint16_t *sp = src + ty * TOAST_W;
-        const uint8_t *ap = s_toast_alpha + ty * TOAST_W;
-        uint16_t *dp = strip + l * LCD_W + TOAST_X;
-        for (int x = 0; x < TOAST_W; x++)
-            if (ap[x]) dp[x] = blend565s(dp[x], sp[x], ap[x]);
-    }
+    banner::overlay<LCD_W>(strip, y0, lines,
+        static_cast<const uint16_t *>(s_toast_spr.getBuffer()), s_toast_alpha, blend565s);
 }
 
 // Waits for the SPI DMA by sleeping a tick at a time instead of spinning: the display task
