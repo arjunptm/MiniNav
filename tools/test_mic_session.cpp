@@ -2,6 +2,23 @@
 #include "../main/aap_mic.h"
 
 int main() {
+    const aap_mic::Heap enough{11 * 1024, 8 * 1024, 9 * 1024, 4 * 1024};
+    assert(enough.allows_preparation() && enough.allows_capture());
+    auto heap = enough;
+    --heap.internal_free;
+    assert(!heap.allows_preparation() && heap.allows_capture());
+    heap = enough;
+    --heap.dma_free;
+    assert(!heap.allows_preparation() && heap.allows_capture());
+    heap.dma_free = 6 * 1024 - 1;
+    assert(!heap.allows_capture());
+    heap = enough;
+    --heap.dma_largest;
+    assert(!heap.allows_capture() && !heap.allows_preparation());
+    heap = enough;
+    heap.internal_free = 8 * 1024 - 1;
+    assert(!heap.allows_capture());
+
     aap_mic::Session voice;
     assert(!voice.open(0) && !voice.open(-1) && !voice.open(4097));
     assert(!voice.requested && !voice.can_send(0));
