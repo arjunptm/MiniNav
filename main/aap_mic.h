@@ -8,6 +8,22 @@ constexpr unsigned sample_rate = 16000;
 constexpr unsigned pcm_bytes = 2048 * sizeof(int16_t);
 constexpr unsigned timestamp_bytes = 8;
 
+struct Heap {
+    size_t internal_free = 0, internal_largest = 0;
+    size_t dma_free = 0, dma_largest = 0;
+
+    bool allows_capture() const {
+        // The S3 AES fallback can need two 1,600-byte aligned buffers plus descriptors.
+        // Leave provisional headroom for those allocations and concurrent projection.
+        return internal_free >= 8 * 1024 && dma_free >= 6 * 1024 && dma_largest >= 4 * 1024;
+    }
+
+    bool allows_preparation() const {
+        // Allow an additional 3 KiB for the observed RX/codec preparation cost and margin.
+        return allows_capture() && internal_free >= 11 * 1024 && dma_free >= 9 * 1024;
+    }
+};
+
 inline void write_timestamp(uint8_t *dest, uint64_t microseconds) {
     for (unsigned i = 0; i < timestamp_bytes; ++i)
         dest[i] = static_cast<uint8_t>(microseconds >> (56 - 8 * i));

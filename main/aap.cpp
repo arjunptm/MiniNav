@@ -365,6 +365,58 @@ static std::atomic<uint32_t> s_mic_requested;  // cancellation observed between 
 static TaskHandle_t s_mic_task;
 static bool s_mic_channel;  // AAP receive task only
 
+static constexpr uint32_t mic_internal_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+static constexpr uint32_t mic_dma_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
+
+static aap_mic::Heap mic_heap() {
+    return {heap_caps_get_free_size(mic_internal_caps), heap_caps_get_largest_free_block(mic_internal_caps),
+            heap_caps_get_free_size(mic_dma_caps), heap_caps_get_largest_free_block(mic_dma_caps)};
+}
+
+static void mic_log_heap(const char *phase, const aap_mic::Heap &heap) {
+    ESP_LOGI(TAG, "mic heap %s: internal free/largest %u/%u, DMA free/largest %u/%u", phase,
+             static_cast<unsigned>(heap.internal_free), static_cast<unsigned>(heap.internal_largest),
+             static_cast<unsigned>(heap.dma_free), static_cast<unsigned>(heap.dma_largest));
+}
+
+struct MicAllocFailure { size_t bytes; uint32_t caps; };
+static MicAllocFailure s_mic_failures[8];
+static unsigned s_mic_failures_used, s_mic_alloc_dropped;
+static std::atomic<unsigned> s_mic_alloc_scope;
+static portMUX_TYPE s_mic_alloc_lock = portMUX_INITIALIZER_UNLOCKED;
+static_assert(std::atomic<unsigned>::is_always_lock_free);
+
+// The heap calls this on the allocation path, potentially from either core. Never
+// allocate, log, take a blocking lock, or retain data from the failed allocation.
+static void IRAM_ATTR mic_alloc_failed(size_t bytes, uint32_t caps, const char *) {
+    if (!s_mic_alloc_scope.load()) return;
+    portENTER_CRITICAL_SAFE(&s_mic_alloc_lock);
+    if (s_mic_alloc_scope.load()) {
+        if (s_mic_failures_used < sizeof(s_mic_failures) / sizeof(s_mic_failures[0])) {
+            s_mic_failures[s_mic_failures_used++] = {bytes, caps};
+        } else {
+            ++s_mic_alloc_dropped;
+        }
+    }
+    portEXIT_CRITICAL_SAFE(&s_mic_alloc_lock);
+}
+
+static void mic_log_alloc_failures() {
+    s_mic_alloc_scope.store(0);
+    portENTER_CRITICAL(&s_mic_alloc_lock);
+    const unsigned used = s_mic_failures_used;
+    const unsigned dropped = s_mic_alloc_dropped;
+    s_mic_failures_used = 0;
+    s_mic_alloc_dropped = 0;
+    portEXIT_CRITICAL(&s_mic_alloc_lock);
+    // Only this worker can reopen the scope, so the records stay stable while logging.
+    for (unsigned i = 0; i < used; ++i) {
+        ESP_LOGW(TAG, "mic-window allocation failed: bytes=%u caps=0x%08x",
+                 static_cast<unsigned>(s_mic_failures[i].bytes), static_cast<unsigned>(s_mic_failures[i].caps));
+    }
+    if (dropped) ESP_LOGW(TAG, "mic-window allocation events omitted: %u", dropped);
+}
+
 static void mic_retire_locked() {
     s_mic_requested.store(0);
     s_mic.close();
@@ -419,8 +471,6 @@ static void mic_handle(uint16_t id, const uint8_t *p, size_t len) {
 
 static void mic_task(void *) {
     constexpr size_t bytes = aap_mic::timestamp_bytes + aap_mic::pcm_bytes;
-    constexpr size_t memory_floor = 8 * 1024;
-    constexpr uint32_t internal_ram = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     constexpr auto chunk_us = aap_mic::pcm_bytes * 1000000ULL / (2 * aap_mic::sample_rate);
     constexpr auto read_us = stopwatch_mic_read_bytes * 1000000ULL / (2 * aap_mic::sample_rate);
     static_assert(aap_mic::pcm_bytes % stopwatch_mic_read_bytes == 0);
@@ -429,21 +479,31 @@ static void mic_task(void *) {
         const uint32_t session = s_mic_requested.load();
         if (!session) continue;
 
-        auto *packet = static_cast<uint8_t *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM));
-        const auto before = heap_caps_get_free_size(internal_ram);
-        const bool prepared = packet && before >= 11 * 1024 && stopwatch_mic_prepare();
-        const auto active = heap_caps_get_free_size(internal_ram);
-        const bool enough_memory = active >= memory_floor;
-        if (prepared && !enough_memory) stopwatch_mic_stop();
+        s_mic_alloc_scope.store(1);
+        const auto before = mic_heap();
+        const bool admit = before.allows_preparation();
+        auto *packet = admit ? static_cast<uint8_t *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) : nullptr;
+        const bool rx_ready = packet && s_mic_requested.load() == session && stopwatch_mic_prepare_rx();
+        const auto after_rx = mic_heap();
+        const bool codec_attempted = rx_ready && after_rx.allows_capture() && s_mic_requested.load() == session;
+        const bool codec_ready = codec_attempted && stopwatch_mic_prepare_codec();
+        const auto prepared = mic_heap();
         bool running = false;
+        bool rx_enabled = false;
+        auto active = prepared;
+        const char *result = !admit ? "headroom before setup" : !packet ? "packet unavailable" :
+                             !rx_ready ? "RX unavailable" : !codec_attempted ? "headroom or cancellation after RX" :
+                             !codec_ready ? "codec unavailable" : "headroom or cancellation before start";
         xSemaphoreTake(s_tx_lock, portMAX_DELAY);
-        if (s_mic_requested.load() == session) {
-            const bool enabled = prepared && enough_memory && s_alive && stopwatch_mic_enable();
-            running = enabled && mic_reply_locked(0);
-            s_mic.streaming = running;
-            if (!running) {
-                if (!enabled) mic_reply_locked(-1);
-                mic_retire_locked();
+        if (codec_ready && s_mic_requested.load() == session && s_alive && mic_heap().allows_capture()) {
+            rx_enabled = stopwatch_mic_enable();
+            active = mic_heap();
+            if (rx_enabled && active.allows_capture()) {
+                running = mic_reply_locked(0);
+                s_mic.streaming = running;
+                result = running ? "closed" : "open reply failed";
+            } else {
+                result = rx_enabled ? "headroom after start" : "RX enable failed";
             }
         }
         xSemaphoreGive(s_tx_lock);
@@ -452,7 +512,6 @@ static void mic_task(void *) {
         const int64_t started = esp_timer_get_time();
         int64_t last_sent = started;
         uint64_t next_timestamp = 0;
-        const char *result = running ? "closed" : "unavailable";
         for (size_t used = 0; running && s_mic_requested.load() == session;) {
             const auto now = esp_timer_get_time();
             if (now - started >= 30000000 || now - last_sent >= 1000000) {
@@ -476,6 +535,12 @@ static void mic_task(void *) {
                 continue;
             }
             if (s_mic.can_send(session) && s_alive && s_encrypted && s_sock >= 0) {
+                if (!mic_heap().allows_capture()) {
+                    s_mic.streaming = false;
+                    result = "headroom during capture";
+                    xSemaphoreGive(s_tx_lock);
+                    break;
+                }
                 if (send_message_locked(CH_MIC, MEDIA_DATA, packet, bytes)) {
                     ++s_mic.unacked;
                     ++packets;
@@ -489,21 +554,32 @@ static void mic_task(void *) {
             }
             xSemaphoreGive(s_tx_lock);
         }
-        stopwatch_mic_stop();
+        xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+        if (s_mic_requested.load() == session) s_mic.streaming = false;
+        xSemaphoreGive(s_tx_lock);
+        const bool shutdown_ok = stopwatch_mic_stop();
+        if (packet) {
+            mbedtls_platform_zeroize(packet, bytes);
+            free(packet);
+        }
+        // On refusal release the RX/codec allocations before encrypting even the
+        // small negative response. Keep the original partial-send failure policy.
         xSemaphoreTake(s_tx_lock, portMAX_DELAY);
         if (s_mic_requested.load() == session) {
             mic_retire_locked();
             mic_reply_locked(-1);
         }
         xSemaphoreGive(s_tx_lock);
-        if (packet) {
-            mbedtls_platform_zeroize(packet, bytes);
-            free(packet);
-        }
-        ESP_LOGI(TAG, "mic %s: %u packets, %u skipped; internal before/active/after %u/%u/%u, low %u, stack low %u",
-                 result, packets, skipped, static_cast<unsigned>(before), static_cast<unsigned>(active),
-                 static_cast<unsigned>(heap_caps_get_free_size(internal_ram)),
-                 static_cast<unsigned>(heap_caps_get_minimum_free_size(internal_ram)),
+        const auto after = mic_heap();
+        mic_log_alloc_failures();
+        mic_log_heap("before", before);
+        if (packet) mic_log_heap("after RX preparation", after_rx);
+        if (codec_attempted) mic_log_heap("after codec preparation", prepared);
+        if (rx_enabled) mic_log_heap("active", active);
+        mic_log_heap("after cleanup", after);
+        ESP_LOGI(TAG, "mic %s: %u packets, %u skipped; shutdown=%s, internal lifetime low %u, stack low %u",
+                 result, packets, skipped, shutdown_ok ? "ok" : "failed",
+                 static_cast<unsigned>(heap_caps_get_minimum_free_size(mic_internal_caps)),
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
     }
 }
@@ -1251,7 +1327,8 @@ void aap_start(void) {
     esp_timer_create(&ta, &s_focus_timer);
     if (!tls_init()) { app_set_error("TLS init failed"); return; }
 #if CONFIG_MININAV_STOPWATCH_MIC
-    if (xTaskCreatePinnedToCore(mic_task, "mic", 4096, nullptr, 6, &s_mic_task, 0) != pdPASS)
+    if (heap_caps_register_failed_alloc_callback(mic_alloc_failed) != ESP_OK ||
+        xTaskCreatePinnedToCore(mic_task, "mic", 4096, nullptr, 6, &s_mic_task, 0) != pdPASS)
         ESP_LOGW(TAG, "Microphone task unavailable");
 #endif
 #if CONFIG_AAM_SERIAL_TRANSPORT
