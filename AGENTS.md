@@ -8,4 +8,4 @@ Use a focused branch and PR. Keep source changes independent across firmware pro
 
 For the StopWatch, use the separate boards/stopwatch CMake entry point and lockfile. Build both targets after shared display changes and compare embedded demo bytes. The circular panel backend uses the same 320 × 240 logical canvas as the decoder and status UI. Consult the README for controls and build commands.
 
-Use boards/stopwatch/BATTERY.md for the standalone battery candidate, its estimate and short physical check. Preserve the accepted M3 archive and the independently built M7 prototype.
+Use boards/stopwatch/BATTERY.md for battery integration evidence and separate standalone and M7 regression gates. Never commission M7 with standalone flash arguments. Preserve the accepted M3 archive and the independently built M7 prototype.
